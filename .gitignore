@@ -1,3 +1,5 @@
 .env
 *.exe
 k_ai-one
+logs/
+*.log

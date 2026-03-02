@@ -3,37 +3,24 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Каталог — тест API</title>
+  <title>Ассистент продаж — Саламат</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
   <div class="wrap">
     <header>
-      <h1>Каталог товаров</h1>
-      <p class="subtitle">Тестовый интерфейс для загрузки товаров и поиска через чат</p>
+      <h1>Ассистент продаж Саламат</h1>
+      <p class="subtitle">Найдите нужные лекарства и узнайте, в каких аптеках они есть в наличии</p>
     </header>
 
     <main>
-      <section class="card">
-        <h2>Добавить товары</h2>
-        <p>Вставьте JSON с массивом товаров и нажмите «Отправить».</p>
-        <textarea id="productsJson" rows="12" placeholder='{"products": [
-  {"id": "1", "name": "Телефон Samsung A54", "characteristics": "6.4, 128 ГБ", "price": 34990, "availability": 5},
-  {"id": "2", "name": "Ноутбук Asus", "characteristics": "15.6, 8 ГБ RAM", "price": 59990, "availability": 2}
-]}'></textarea>
-        <div class="row">
-          <button type="button" id="btnProducts">Отправить</button>
-          <span id="productsStatus" class="status"></span>
-        </div>
-      </section>
-
       <section class="card chat">
-        <h2>Чат-поиск</h2>
-        <p>Напишите запрос, например: «телефон самсунг», «ноутбук», «что есть в наличии».</p>
+        <h2>Чат с ассистентом</h2>
+        <p>Напишите название лекарства, например: «парацетамол 5 шт», «ибупрофен», «найди аспирин».</p>
         <div class="chatArea">
           <div id="chatLog" class="chatLog"></div>
           <div class="chatInputRow">
-            <input type="text" id="chatInput" placeholder="Ваш запрос..." autocomplete="off">
+            <input type="text" id="chatInput" placeholder="Например: парацетамол 5 шт..." autocomplete="off">
             <button type="button" id="btnChat">Отправить</button>
           </div>
         </div>

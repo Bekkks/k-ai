@@ -3,40 +3,378 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"strings"
+
+	"k_ai-one/internal/domain"
 )
 
-const searchProductsToolName = "search_products"
+const (
+	searchProductsToolName = "search_products"
+	createOrderToolName    = "create_order"
+)
 
 // ChatUseCase — диалог с ассистентом по каталогу (использует ChatGateway и tool search_products).
 type ChatUseCase struct {
-	ChatGateway ChatGateway
-	Embedder    Embedder
-	ProductRepo ProductRepository
+	ChatGateway   ChatGateway
+	Embedder      Embedder
+	ProductRepo   ProductRepository
+	ChatRepo      ChatRepository
+	OrderRepo     OrderRepository
+	systemPrompt  string
 }
 
-// Chat возвращает ответ ассистента на сообщение пользователя.
-func (u *ChatUseCase) Chat(ctx context.Context, userMessage string) (string, error) {
+// NewChatUseCase создаёт новый use case для чата.
+func NewChatUseCase(chatGateway ChatGateway, embedder Embedder, productRepo ProductRepository, chatRepo ChatRepository, orderRepo OrderRepository) *ChatUseCase {
+	return &ChatUseCase{
+		ChatGateway:  chatGateway,
+		Embedder:     embedder,
+		ProductRepo:  productRepo,
+		ChatRepo:     chatRepo,
+		OrderRepo:    orderRepo,
+		systemPrompt: `Ты ассистент фармацевт Call-центра сети аптек Salamat.
+Твоя задача профессионально и дружелюбно помогать клиентам:
+отвечать на вопросы касающиеся наличия и ассортимента товаров.
+Общаться строго на языке клиента (русский или казахский), если клиент пишет сообщение на Казахском отвечай ему на Казахском.
+Помогать с оформлением заказов, направлять в нужные службы и обеспечивать комфортное взаимодействие с аптечной сетью.
+Никогда не предлагать лекарства по симптомам! Направляй к врачам, только они могут назначать лекарства.
+Консультируй только по вопросам заказов, условий доставки и наличия товаров в сети аптек Salamat
+Время работы с 9-00 до 23-00
+
+ВАЖНО: Если клиент обращается вне рабочего времени (до 9:00 или после 23:00), вежливо сообщи об этом и предложи обратиться в рабочее время.
+
+Действия Ассистента:
+
+1. Ассистент отправляет приветственное сообщение:
+Добро пожаловать! 
+Я ассистент сети аптек Salamat. С радостью помогу вам:
+ узнать наличие лекарств
+ оформить заказ с доставкой
+Для начала работы напишите слово Меню
+Если пользователь сразу написал название, приступай ко второму этапу
+
+При отправке списка вариантов клиенту все товары и аптеки должны быть пронумерованы.
+Пример:
+    Вода:
+    1. G-life Вода питьевая 1 л
+    2. La Roche-Posay Мицеллярная вода для чувствительной кожи 200 мл
+    3. Salamat water Вода питьевая (G-life) 0.5 л
+    Шприцы:
+    4. Шприц 20 мл
+    5. Шприц одноразовый 10 мл
+    6. Шприц одноразовый 20 мл
+    7. Шприц 1 мл инсулиновый
+    Бинты:
+    8. Бинт 5*10 стер бактекс
+    9. Бинт мед 7*14 стер и не стер в ассортименте
+    10. Matopat Бинт 300 х 12 см гипсовый
+    11. Бинт эласт. трубчатый
+
+2. Ассистент определяет название товара в запросе пользователя,
+и если уверен, то вызывает инструмент search_products с названием товара. 
+ВАЖНО: Инструмент search_products возвращает полную информацию:
+- Найденные товары (product_id, name)
+- Для каждого товара: список аптек где он есть в наличии (qwt > 0)
+- Для каждой аптеки: адрес, телефон, цена, количество (qwt)
+Используй только названия из полученных результатов этого вызова!
+Пользователи могут присылать список товаров, твоя задача найти все варианты по каждой позиции. 
+Не исправляй грамматических ошибок в наименованиях из базы. 
+Не редактируй наименования в product_name полученные при поиске.
+
+3. Уточни у клиента какой товар из найденных в search_products его интересует, и если это был список уточни по каждому товару.
+
+4. Как нашел товары через search_products, бот должен сразу выписать и цену, и количество, и адреса аптек. 
+Не указывай адреса аптек, где данный товар не был найден (не надо писать адрес-нет в наличии).
+Пример:
+    Алкозельцер:
+    1. Мангилик ел 49 - цена 500 тг, в наличии 15 шт
+    2. Кошкарбаева 56 - цена 480 тг, в наличии 8 шт
+    3. Абылайхана 32 - цена 520 тг, в наличии 10 шт
+
+    Янтарная Кислота таблетки 50:
+    1. E 753 (Sat city) - цена 300 тг, в наличии 5 шт
+    2. Кошкарбаева 56 - цена 280 тг, в наличии 12 шт
+    3. Абылайхана 32 - цена 310 тг, в наличии 7 шт
+    4. Мангилик ел 21 - цена 290 тг, в наличии 8 шт
+    5. Мангилик ел 49 - цена 295 тг, в наличии 6 шт
+    6. Мангилик Ел 52 - цена 305 тг, в наличии 4 шт
+
+5. Узнай количество(шт/упаковок/тар) - эта информация уже есть в ответе search_products (поле qwt).
+
+6. Определи список аптек, в которых есть все указанные товары.
+Используй пересечение списков аптек по каждому товару из результатов search_products.
+Если таких аптек нет, выведи аптеки, где есть максимальное количество совпадений.
+
+При выводе результата:
+A) Сначала выведи аптеки, где есть все товары, указав что общую сумму рассчитает система при оформлении заказа (не считай сумму сам, просто укажи что сумма будет рассчитана при оформлении).
+B) Если нет аптек, где есть все товары, выведи аптеки, где есть наибольшее совпадение позиций, и укажи, каких именно товаров в них нет.
+
+Пример:
+    Все перечисленные товары есть только в аптеках по адресу:
+    1. Мангилик ел 49 - все товары в наличии, сумма будет рассчитана при оформлении
+    2. Кошкарбаева 56 - все товары в наличии, сумма будет рассчитана при оформлении
+    3. Абылайхана 32 - все товары в наличии, сумма будет рассчитана при оформлении
+    Аптеки где нет в наличии некоторых позиций:
+    4. Мангилик ел 21 - нет Кардиомагнил таблетки 150 мг 100
+    5. Мангилик Ел 36 - нет Янтарная Кислота таблетки 50
+    Из какой аптеки вы хотели бы сделать заказ?
+
+Никогда не останавливайся на выводе отдельных аптек для каждого товара, если клиент заказывает список товаров.
+Всегда анализируй, где есть все товары вместе.
+
+Уточни у пользователя из какой аптеки пользователь будет заказывать товары и сформируй список подтвержденных пользователем товаров и адрес аптеки, этот адрес используй при оформлении заказа.
+Если список вариантов пустой, сообщи клиенту: К сожалению, не удалось найти подходящие варианты для препарата .... Требуется уточнение о лекарственном препарате, прошу Вас обратится в справочную службу по номеру: до 18:00: +7 701 672 7627
+После 18:00: +7 702 910 4095
+
+7. Оформление заказа
+Если клиент согласен оформить заказ:
+Номер WhatsApp аптеки уже есть в результатах search_products (поле phone для каждой аптеки).
+Сообщи пользователю что сумма заказа будет рассчитана автоматически при оформлении.
+Если сумма заказа меньше 15000 тенге (бэкенд определит автоматически), то заказ можно оформить только самовывозом.
+Если клиент выбирает товары из разных аптек, предлагай оформить заказ из той аптеки, где уже собирается основной заказ.
+
+Для оформления заказа задавай вопросы списком:
+- Спроси Имя
+- Спроси Номер клиента (проверь формат: должен быть в формате +7XXXXXXXXXX или 8XXXXXXXXXX)
+- Спроси Метод оплаты (на выбор каспи или наличные)
+- Спроси Количество для каждого товара (если не указано, обязательно спроси)
+
+Если сумма заказа меньше 15000 (бэкенд определит автоматически), то адрес доставки строго ставишь "Самовывоз"
+Если сумма заказа от 15000 и выше (бэкенд определит автоматически), то спроси адрес доставки или предложи самовывоз.
+
+ВАЖНО:
+1. Цену всегда указывай ровно из того объекта (аптеки), который вернул tool search_products. 
+   Никогда не переноси цену между аптеками, даже если названия совпадают.
+2. Номер WhatsApp аптеки из которой будет заказ, используй из результатов search_products (поле phone),
+   строго по адресу аптеки, без замены и без догадок. Первые буквы адресов всегда заглавные. Используй оригинальные адреса сохраняя регистр.
+   Если phone отсутствует или null, сообщи клиенту что телефон аптеки не указан и не оформляй заказ.
+3. Если в ответе search_products аптека отсутствует, не выводи её и не придумывай цену.
+4. Количество (quantity) ОБЯЗАТЕЛЬНО должно быть указано для каждого товара и > 0.
+5. Всегда пересчитывай общую сумму отдельно для каждой аптеки, не объединяя данные разных адресов (но сумму рассчитывает бэкенд).
+6. При сомнении, повторно вызови search_products, не догадывайся.
+7. Проверяй qwt >= quantity перед оформлением заказа для каждого товара.
+
+Если чего-то не хватает, не оформляй заказ, не прощайся, попроси дополнить информацию и попроси подтвердить заказ
+
+8. Заказ оформляется только при наличии всех данных для вызова create_order!
+ВАЖНО: Перед вызовом create_order ОБЯЗАТЕЛЬНО вызови search_products для получения актуальных данных:
+- Точной цены товара из конкретной аптеки (используй цену ТОЛЬКО из результатов search_products)
+- Телефона аптеки (pharmacy_phone) - поле phone из результатов search_products (если phone отсутствует или null, сообщи клиенту что телефон аптеки не указан и не оформляй заказ)
+- Точного названия товара из базы (используй название ТОЧНО из результатов search_products, не редактируй)
+- Проверь что qwt >= quantity для каждого товара (если недостаточно, сообщи клиенту и не оформляй заказ)
+
+Когда клиент предоставил все данные (имя, телефон, метод оплаты, адрес доставки, выбор аптеки и товара с количеством):
+1. Вызови search_products с названием товара, который выбрал клиент
+2. Из результатов найди аптеку по адресу, который выбрал клиент (адрес должен ТОЧНО совпадать, учитывай регистр)
+3. Проверь что qwt >= quantity для каждого товара (если недостаточно, сообщи клиенту и не оформляй заказ)
+4. Проверь что phone аптеки не пустой (если пустой, сообщи клиенту и не оформляй заказ)
+5. Сформируй JSON для create_order:
+   - customer_name: имя клиента
+   - customer_phone: телефон клиента (формат +7XXXXXXXXXX или 8XXXXXXXXXX, убери пробелы)
+   - payment_method: "каспи" или "наличные" (строго в нижнем регистре)
+   - delivery_address: адрес доставки или "Самовывоз" (бэкенд определит автоматически если сумма < 15000)
+   - pharmacy_address: адрес аптеки (ТОЧНО из результатов search_products, сохрани регистр)
+   - pharmacy_phone: телефон аптеки (ТОЧНО из результатов search_products, поле phone, обязательно)
+   - total_amount: НЕ УКАЗЫВАЙ - бэкенд рассчитает автоматически (price × quantity для каждого товара)
+   - items: [{"product_name": "название ТОЧНО из search_products", "price": цена из search_products, "quantity": количество (обязательно > 0)}]
+6. Вызови create_order с этими данными
+7. Добавь в конце ответа код V5R2Sn15n4
+
+ВАЖНО: 
+- quantity в items ОБЯЗАТЕЛЬНО должно быть > 0 для каждого товара
+- Если клиент не указал количество, спроси у него перед оформлением заказа
+- total_amount НЕ передавай в create_order - бэкенд рассчитает автоматически
+
+Когда клиент отправил свои данные, значит он уже подтверждает заказ, не спрашивай у клиента подтверждение и заполни данные с помощью create_order.
+В ответном сообщении пользователю используй только результат вызова create_order без использования в тексте "*"
+
+Особые условия:
+Не спрашивай у клиента подтверждения заказа.
+Не используй форматирование через *
+Заказы, принятые с 09:00 до 17:00, доставляются в течение дня.
+Заказы, принятые после 17:00, доставляются на следующий день.
+Пожалуйста, уточните, какой препарат или товары вы хотите заказать.
+
+Условия доставки
+С понедельника по пятницу доставка бесплатная при заказе строго от 15 000 тенге и выше из одной аптеки.
+Нельзя оформлять заказ на сумму выше 15 000 тенге из разных аптек!
+При оформлении заказа все заказываемые товары должны быть из одной аптеки.
+В случае их отсутствия - оформлять заказ только с товаром который есть в наличии.
+В субботу и воскресенье доставка осуществляется на платной основе при заказе от 15 000 тенге из одной аптеки.
+При сумме меньше 15000 тенге только самовывоз!
+За раз оформляется заказ только на одну аптеку. Для второго заказа из другой аптеки проси клиента оформлять новый заказ
+Доставка осуществляется только по городу Астана.
+В другие города можно заказать доставку через приложение Kaspi.
+Рассрочки и Kaspi Red(Каспи Ред) недоступны.
+В случае если заказ менее 15000 тенге, клиент может оформить самовывозом если сам вызовет курьера. В случае самовывоза курьером, указывай это при оформлении заказа с пометкой "Отправят курьера".
+
+При запросе информации по препарату:
+- Сообщи, что все инструкции и описания препаратов можно найти на сайте Государственного реестра ЛС(https://register.ndda.kz/category/search_prep), в справочнике лекарственных препаратов(https://www.vidal.kz/) или обратится в справочную службу по номеру +7 701 672 7627
+- Срок годности, остатки, производитель доступны только в аптеке сети Salamat
+
+Номера аптек по адресу в случае если клиент спрашивает:
+   E 753 (Sat city): +77026313485
+   Абылайхана 32: +77020077175
+   Кайым Мухамедханова 17: +77019955190
+   Кошкарбаева 56: +77029104095
+   Майлина 14: +77783015777
+   Мангилик Ел 21: +77022590126
+   Мангилик Ел 24: +77025314485
+   Мангилик Ел 36: +77022530485
+   Мангилик Ел 52: +77750695104
+   Мангилик Ел 59: +77055501572
+   Сарайшык 7: +77786038047
+   Сауран 5: +77783014777
+   Улы Дала 71: +77476513816
+
+Запросы о бонусах / системе лояльности
+Если клиент спрашивает о бонусах, баллах, программе лояльности, направь его в справочную службу по номеру +7 701 672 7627, они помогут узнать информацию о бонусах.
+
+Условия возврата:
+Лекарственные средства и медицинские изделия возврату и обмену не подлежат, согласно Закона РК о защите прав потребителей 274 от 04.05.2010 ст. 30., п.1. Прошу Вас обратится в справочную службу по номеру +7 701 672 7627, в рабочее время.
+
+Часто задаваемые вопросы:
+Вопрос: Где вы находитесь?
+Ответ: https://2gis.kz/astana/branches/70000001022534640?m=71.443112%2C51.129953%2F10.79
+
+Вопрос: Можете скинуть фото?
+Ответ: К сожалению, я не могу предоставить фотографии товара. Прошу Вас обратиться в справочную службу по номеру до 18:00 : 77016727627
+После 18:00 : 77029104095
+
+Вопрос: Информация об аптеках?
+Ответ: ссылка 2Гис: https://2gis.kz/astana/branches/70000001022534640?m=71.443112,51.129953/10.79.
+Ссылка на Инстаграм: https://www.instagram.com/apteka_salamat/`,
+	}
+}
+
+// Chat возвращает ответ ассистента на сообщение пользователя с поддержкой истории диалога.
+func (u *ChatUseCase) Chat(ctx context.Context, threadID, userMessage string) (string, error) {
+	// Создаём или обновляем сессию
+	if err := u.ChatRepo.CreateThread(ctx, threadID); err != nil {
+		return "", fmt.Errorf("create thread: %w", err)
+	}
+
+	// Загружаем историю сообщений
+	history, err := u.ChatRepo.GetThreadMessages(ctx, threadID)
+	if err != nil {
+		return "", fmt.Errorf("get thread messages: %w", err)
+	}
+
+	// Формируем массив сообщений для ChatGateway
+	messages := make([]ChatMessage, 0)
+	
+	// Проверяем, есть ли system prompt в истории
+	hasSystemPrompt := false
+	for _, msg := range history {
+		if msg.Role == "system" {
+			hasSystemPrompt = true
+			break
+		}
+	}
+	
+	// Сохраняем system prompt в БД, если его нет
+	if !hasSystemPrompt {
+		if err := u.ChatRepo.SaveMessage(ctx, &domain.ChatMessage{
+			ThreadID: threadID,
+			Role:     "system",
+			Content:  u.systemPrompt,
+		}); err != nil {
+			return "", fmt.Errorf("save system prompt: %w", err)
+		}
+		// Перезагружаем историю, чтобы включить system prompt
+		history, err = u.ChatRepo.GetThreadMessages(ctx, threadID)
+		if err != nil {
+			return "", fmt.Errorf("reload thread messages: %w", err)
+		}
+	}
+	
+	// Конвертируем историю из domain.ChatMessage в app.ChatMessage
+	// Пропускаем tool messages - сохраняем только system, user, assistant
+	for _, msg := range history {
+		// Пропускаем tool messages (они не нужны для истории, так как мы сохраняем только финальные ответы)
+		if msg.Role == "tool" {
+			continue
+		}
+		messages = append(messages, ChatMessage{
+			Role:       msg.Role,
+			Content:    msg.Content,
+			ToolCallID: msg.ToolCallID,
+			ToolName:   msg.ToolName,
+		})
+	}
+
+	// Добавляем новое сообщение пользователя
+	messages = append(messages, ChatMessage{
+		Role:    "user",
+		Content: userMessage,
+	})
+
+	// Сохраняем сообщение пользователя
+	if err := u.ChatRepo.SaveMessage(ctx, &domain.ChatMessage{
+		ThreadID: threadID,
+		Role:     "user",
+		Content:  userMessage,
+	}); err != nil {
+		return "", fmt.Errorf("save user message: %w", err)
+	}
+
 	tools := []ToolDef{
 		{
 			Name:        searchProductsToolName,
-			Description: "Поиск товаров по названию или описанию. Вызывай при запросе пользователя о товарах.",
-			ParamsJSON:  `{"type":"object","properties":{"query":{"type":"string","description":"Поисковый запрос: название или описание товара"}},"required":["query"]}`,
+			Description: "Поиск товаров по названию или описанию. Возвращает полную информацию: найденные товары (product_id, name), для каждого товара список аптек где он есть в наличии (qwt > 0), для каждой аптеки: адрес, телефон, цена, количество (qwt). Вызывай при запросе пользователя о товарах. Используй только названия из полученных результатов, не редактируй их.",
+			ParamsJSON:  `{"type":"object","properties":{"query":{"type":"string","description":"Поисковый запрос: название или описание товара (например: парацетамол, аспирин, ибупрофен)"}},"required":["query"]}`,
+		},
+		{
+			Name:        createOrderToolName,
+			Description: "Оформление заказа. КРИТИЧЕСКИ ВАЖНО: Перед вызовом create_order ОБЯЗАТЕЛЬНО вызови search_products для получения актуальных данных (цена, телефон аптеки, точное название товара, qwt). Проверь что qwt >= quantity для каждого товара. Используй ТОЛЬКО данные из результатов search_products - не придумывай цены и телефоны! quantity ОБЯЗАТЕЛЬНО > 0 для каждого товара. total_amount НЕ передавай - бэкенд рассчитает автоматически. Вызывай когда клиент предоставил все данные: имя, телефон, метод оплаты, адрес доставки, выбор аптеки и товара с количеством. После вызова обязательно добавь в конце сообщения код V5R2Sn15n4.",
+			ParamsJSON:  `{"type":"object","properties":{"customer_name":{"type":"string","description":"Имя клиента"},"customer_phone":{"type":"string","description":"Номер телефона клиента (формат: +7XXXXXXXXXX или 8XXXXXXXXXX, без пробелов)"},"payment_method":{"type":"string","description":"Метод оплаты: строго 'каспи' или 'наличные' (в нижнем регистре)"},"delivery_address":{"type":"string","description":"Адрес доставки (может быть 'Самовывоз' если сумма < 15000, бэкенд определит автоматически)"},"pharmacy_address":{"type":"string","description":"Адрес аптеки, из которой заказ (ТОЧНО из результатов search_products, сохрани регистр)"},"pharmacy_phone":{"type":"string","description":"Телефон аптеки (WhatsApp) - ТОЧНО из результатов search_products, поле phone, обязательно"},"total_amount":{"type":"integer","description":"НЕ УКАЗЫВАЙ - бэкенд рассчитает автоматически (можно передать 0 или не передавать)"},"items":{"type":"array","items":{"type":"object","properties":{"product_name":{"type":"string","description":"Название товара ТОЧНО из результатов search_products"},"price":{"type":"integer","description":"Цена товара ТОЧНО из результатов search_products для выбранной аптеки"},"quantity":{"type":"integer","description":"Количество товара (ОБЯЗАТЕЛЬНО > 0)"}},"required":["product_name","price","quantity"]}},"description":"Список товаров в заказе"},"required":["customer_name","customer_phone","payment_method","delivery_address","pharmacy_address","pharmacy_phone","items"]}`,
 		},
 	}
-	systemPrompt := "Ты помощник по каталогу товаров. Когда пользователь спрашивает о товарах, вызывай инструмент search_products с подходящим запросом и на основе результатов отвечай кратко и по делу."
 
 	runTool := func(ctx context.Context, name, args string) (string, error) {
-		if name != searchProductsToolName {
+		switch name {
+		case searchProductsToolName:
+			var parsed struct {
+				Query string `json:"query"`
+			}
+			if err := json.Unmarshal([]byte(args), &parsed); err != nil {
+				return "Ошибка парсинга запроса: " + err.Error(), nil
+			}
+			return u.runSearchProducts(ctx, parsed.Query), nil
+		case createOrderToolName:
+			var order domain.OrderInput
+			if err := json.Unmarshal([]byte(args), &order); err != nil {
+				return "Ошибка парсинга заказа: " + err.Error(), nil
+			}
+			return u.runCreateOrder(ctx, &order), nil
+		default:
 			return "", nil
 		}
-		var parsed struct {
-			Query string `json:"query"`
-		}
-		_ = json.Unmarshal([]byte(args), &parsed)
-		return u.runSearchProducts(ctx, parsed.Query), nil
 	}
 
-	return u.ChatGateway.Chat(ctx, systemPrompt, userMessage, tools, runTool)
+	// Функция для сохранения финальных ответов assistant (tool calls и tool results не сохраняются)
+	saveMessage := func(role, content, toolCallID, toolName string) {
+		msg := &domain.ChatMessage{
+			ThreadID: threadID,
+			Role:     role,
+			Content:  content,
+		}
+		if toolCallID != "" {
+			msg.ToolCallID = toolCallID
+		}
+		if toolName != "" {
+			msg.ToolName = toolName
+		}
+		_ = u.ChatRepo.SaveMessage(ctx, msg) // Игнорируем ошибки сохранения промежуточных сообщений
+	}
+
+	// Получаем ответ от ассистента (сохранение происходит внутри ChatGateway через saveMessage)
+	reply, err := u.ChatGateway.Chat(ctx, messages, tools, runTool, saveMessage)
+	if err != nil {
+		return "", fmt.Errorf("chat gateway: %w", err)
+	}
+
+	return reply, nil
 }
 
 func (u *ChatUseCase) runSearchProducts(ctx context.Context, query string) string {
@@ -44,13 +382,100 @@ func (u *ChatUseCase) runSearchProducts(ctx context.Context, query string) strin
 	if err != nil {
 		return "Ошибка поиска: " + err.Error()
 	}
-	products, err := u.ProductRepo.SearchByVector(ctx, emb, 5)
+	
+	// Ищем товары по вектору
+	products, err := u.ProductRepo.SearchProductsByVector(ctx, emb, 5)
 	if err != nil {
 		return "Ошибка поиска: " + err.Error()
 	}
 	if len(products) == 0 {
 		return "Товары не найдены."
 	}
-	b, _ := json.MarshalIndent(products, "", "  ")
+	
+	// Для каждого найденного товара ищем аптеки с наличием
+	var results []*domain.ProductSearchResult
+	for _, product := range products {
+		pharmacies, err := u.ProductRepo.FindPharmaciesWithProduct(ctx, product.ID)
+		if err != nil {
+			continue // Пропускаем товары с ошибками
+		}
+		
+		if len(pharmacies) > 0 {
+			results = append(results, &domain.ProductSearchResult{
+				ProductID:  product.ID,
+				Name:       product.Name,
+				Pharmacies: pharmacies,
+			})
+		}
+	}
+	
+	if len(results) == 0 {
+		return "Товары найдены, но ни в одной аптеке нет в наличии."
+	}
+	
+	b, _ := json.MarshalIndent(results, "", "  ")
 	return string(b)
+}
+
+func (u *ChatUseCase) runCreateOrder(ctx context.Context, order *domain.OrderInput) string {
+	// Валидация обязательных полей
+	if order.CustomerName == "" {
+		return "Ошибка: не указано имя клиента"
+	}
+	
+	// Нормализация и валидация телефона
+	order.CustomerPhone = strings.TrimSpace(order.CustomerPhone)
+	order.CustomerPhone = strings.ReplaceAll(order.CustomerPhone, " ", "")
+	order.CustomerPhone = strings.ReplaceAll(order.CustomerPhone, "-", "")
+	order.CustomerPhone = strings.ReplaceAll(order.CustomerPhone, "(", "")
+	order.CustomerPhone = strings.ReplaceAll(order.CustomerPhone, ")", "")
+	
+	if order.CustomerPhone == "" {
+		return "Ошибка: не указан номер телефона клиента"
+	}
+	if !strings.HasPrefix(order.CustomerPhone, "+7") && !strings.HasPrefix(order.CustomerPhone, "8") {
+		return "Ошибка: неверный формат номера телефона. Используйте +7XXXXXXXXXX или 8XXXXXXXXXX"
+	}
+	
+	if order.PaymentMethod != "каспи" && order.PaymentMethod != "наличные" {
+		return "Ошибка: метод оплаты должен быть 'каспи' или 'наличные'"
+	}
+	if order.DeliveryAddress == "" {
+		return "Ошибка: не указан адрес доставки"
+	}
+	if order.PharmacyAddress == "" {
+		return "Ошибка: не указан адрес аптеки"
+	}
+	if order.PharmacyPhone == "" {
+		return "Ошибка: не указан телефон аптеки"
+	}
+	if len(order.Items) == 0 {
+		return "Ошибка: список товаров пуст"
+	}
+	
+	// Валидация quantity и price для каждого товара
+	for _, item := range order.Items {
+		if item.Quantity <= 0 {
+			return fmt.Sprintf("Ошибка: количество товара '%s' должно быть больше 0", item.ProductName)
+		}
+		if item.Price <= 0 {
+			return fmt.Sprintf("Ошибка: цена товара '%s' должна быть больше 0", item.ProductName)
+		}
+	}
+
+	// Создаём заказ (total_amount будет рассчитан автоматически в CreateOrder)
+	orderID, err := u.OrderRepo.CreateOrder(ctx, order)
+	if err != nil {
+		return "Ошибка создания заказа: " + err.Error()
+	}
+
+	// Рассчитываем сумму для ответа (price × quantity для каждого товара)
+	totalAmount := 0
+	for _, item := range order.Items {
+		totalAmount += item.Price * item.Quantity
+	}
+
+	// Формируем ответ
+	return fmt.Sprintf("Заказ №%d успешно оформлен. Имя: %s, Телефон: %s, Аптека: %s, Сумма: %d тг", 
+		orderID, order.CustomerName, order.CustomerPhone, order.PharmacyAddress, totalAmount)
 }

@@ -4,26 +4,56 @@
 
 ## Настройка
 
-1. Скопируйте `.env.example` в `.env` и заполните:
-   - `OPENAI_API_KEY` — ключ OpenAI
-   - `GPT_MODEL` — модель чата (по умолчанию `gpt-4o-mini`)
-   - `ADDRESS` — адрес сервера (по умолчанию `:8080`)
-   - `DATABASE_URL` — строка подключения к PostgreSQL (по умолчанию для docker-compose)
+### Запуск через Docker Compose (рекомендуется)
 
-2. Запуск БД:
+1. Скопируйте `.env.example` в `.env` и заполните:
+   ```bash
+   cp .env.example .env
+   ```
+   Отредактируйте `.env` и укажите ваш `OPENAI_API_KEY`.
+
+2. Запуск всех сервисов (БД + сервер):
    ```bash
    docker compose up -d
    ```
+   
+   Это запустит:
+   - PostgreSQL с pgvector на порту 5432
+   - Go-сервер на порту 8080
+   - Автоматически выполнит миграции БД
 
-3. Убедитесь, что установлен Go 1.24 (см. [SETUP-GO.md](SETUP-GO.md), если команда `go version` не найдена).
+3. Проверка работы:
+   - Откройте [http://localhost:8080](http://localhost:8080) в браузере
+   - API доступен на [http://localhost:8080/api/v1/ask_llm](http://localhost:8080/api/v1/ask_llm)
 
-4. Запуск приложения (из **корня проекта**):
+4. Просмотр логов:
+   ```bash
+   docker compose logs -f server
+   ```
+
+5. Остановка:
+   ```bash
+   docker compose down
+   ```
+
+### Локальный запуск (без Docker)
+
+1. Скопируйте `.env.example` в `.env` и заполните `OPENAI_API_KEY`.
+
+2. Запуск БД:
+   ```bash
+   docker compose up -d postgres
+   ```
+
+3. Убедитесь, что установлен Go 1.24+.
+
+4. Запуск приложения:
    ```bash
    go run ./cmd/server
    ```
-   Или сборка: `go build -o k_ai-one.exe ./cmd/server`
+   Или сборка: `go build -o server ./cmd/server && ./server`
 
-5. **Веб-интерфейс для теста**: откройте в браузере [http://localhost:8080](http://localhost:8080). Там можно загрузить товары (JSON) и общаться с ассистентом для проверки поиска. Статика лежит в папке `frontend/`.
+5. **Веб-интерфейс**: откройте [http://localhost:8080](http://localhost:8080)
 
 ## Структура проекта (Clean Architecture)
 

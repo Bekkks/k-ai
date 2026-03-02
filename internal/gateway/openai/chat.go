@@ -3,6 +3,9 @@ package openai
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/url"
+	"time"
 
 	"github.com/sashabaranov/go-openai"
 	"github.com/sashabaranov/go-openai/jsonschema"
@@ -16,26 +19,55 @@ type ChatGateway struct {
 	model  string
 }
 
-// NewChatGateway создаёт шлюз чата (model — например gpt-4o-mini).
+// NewChatGateway создаёт шлюз чата с прокси через SSH-туннель.
 func NewChatGateway(apiKey, model string) *ChatGateway {
+	// 1. Настройка прокси для работы через SSH-туннель (локальный порт 39122)
+	proxyUrl, _ := url.Parse("http://127.0.0.1:39122")
+	
+	transport := &http.Transport{
+		Proxy: http.ProxyURL(proxyUrl),
+	}
+
+	httpClient := &http.Client{
+		Transport: transport,
+		Timeout:   time.Minute * 2,
+	}
+
+	// 2. Создание конфига с кастомным HTTP-клиентом
+	config := openai.DefaultConfig(apiKey)
+	config.HTTPClient = httpClient
+
 	return &ChatGateway{
-		client: openai.NewClient(apiKey),
+		client: openai.NewClientWithConfig(config),
 		model:  model,
 	}
 }
 
 // Chat выполняет диалог с поддержкой tool calls; runTool вызывается при каждом tool call.
-func (g *ChatGateway) Chat(ctx context.Context, systemPrompt, userMessage string, tools []app.ToolDef, runTool app.ToolRunner) (string, error) {
+// Принимает массив сообщений с историей диалога.
+// saveMessage вызывается только для сохранения финальных ответов assistant (без tool calls и tool results).
+func (g *ChatGateway) Chat(ctx context.Context, messages []app.ChatMessage, tools []app.ToolDef, runTool app.ToolRunner, saveMessage func(role, content, toolCallID, toolName string)) (string, error) {
 	openaiTools := makeOpenAITools(tools)
-	messages := []openai.ChatCompletionMessage{
-		{Role: openai.ChatMessageRoleSystem, Content: systemPrompt},
-		{Role: openai.ChatMessageRoleUser, Content: userMessage},
+	
+	// Конвертируем app.ChatMessage в openai.ChatCompletionMessage
+	// В истории не должно быть tool messages (мы их не сохраняем)
+	openaiMessages := make([]openai.ChatCompletionMessage, 0, len(messages))
+	for _, msg := range messages {
+		// Пропускаем tool messages при загрузке истории (их не должно быть)
+		if msg.Role == openai.ChatMessageRoleTool {
+			continue
+		}
+		openaiMsg := openai.ChatCompletionMessage{
+			Role:    msg.Role,
+			Content: msg.Content,
+		}
+		openaiMessages = append(openaiMessages, openaiMsg)
 	}
 
 	for {
 		resp, err := g.client.CreateChatCompletion(ctx, openai.ChatCompletionRequest{
 			Model:    g.model,
-			Messages: messages,
+			Messages: openaiMessages,
 			Tools:    openaiTools,
 		})
 		if err != nil {
@@ -47,21 +79,32 @@ func (g *ChatGateway) Chat(ctx context.Context, systemPrompt, userMessage string
 		msg := resp.Choices[0].Message
 
 		if len(msg.ToolCalls) > 0 {
+			// Не сохраняем assistant с tool calls - сохраняем только финальные ответы
 			for _, tc := range msg.ToolCalls {
 				result, err := runTool(ctx, tc.Function.Name, tc.Function.Arguments)
 				if err != nil {
 					result = "Ошибка: " + err.Error()
 				}
-				messages = append(messages, msg)
-				messages = append(messages, openai.ChatCompletionMessage{
+				// Важно: в go-openai нужно добавлять сообщение с ToolCalls перед результатом
+				openaiMessages = append(openaiMessages, msg)
+				toolMsg := openai.ChatCompletionMessage{
 					Role:       openai.ChatMessageRoleTool,
 					Content:    result,
 					ToolCallID: tc.ID,
 					Name:       tc.Function.Name,
-				})
+				}
+				openaiMessages = append(openaiMessages, toolMsg)
+				
+				// НЕ сохраняем tool messages в БД - сохраняем только финальные ответы assistant
 			}
 			continue
 		}
+		
+		// Сохраняем только финальный ответ assistant (без tool calls)
+		if saveMessage != nil {
+			saveMessage(openai.ChatMessageRoleAssistant, msg.Content, "", "")
+		}
+		
 		return msg.Content, nil
 	}
 }

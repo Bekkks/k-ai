@@ -9,6 +9,31 @@ services:
       - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8080:8080"
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/products?sslmode=disable
+      OPENAI_API_KEY: ${OPENAI_API_KEY}
+      GPT_MODEL: ${GPT_MODEL:-gpt-4o-mini}
+      ADDRESS: ${ADDRESS:-:8080}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      # Монтируем миграции и frontend для разработки (опционально)
+      - ./migrations:/app/migrations:ro
+      - ./frontend:/app/frontend:ro
+    restart: unless-stopped
 
 volumes:
   pgdata:
