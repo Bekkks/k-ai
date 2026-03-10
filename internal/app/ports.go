@@ -6,46 +6,39 @@ import (
 	"k_ai-one/internal/domain"
 )
 
-// ProductRepository — порт хранилища товаров и аптек (векторный поиск и сохранение).
+// ProductRepository — порт хранилища товаров (векторный поиск и сохранение).
 type ProductRepository interface {
 	// Сохранение товара с эмбеддингом
-	SaveProduct(ctx context.Context, name string, embedding []float32) (int, error)
+	SaveProduct(ctx context.Context, product *domain.Product, embedding []float32) (int, error)
 	
-	// Поиск товаров по вектору
+	// Поиск товаров по вектору (возвращает полную информацию с qwt и price)
 	SearchProductsByVector(ctx context.Context, embedding []float32, limit int) ([]*domain.Product, error)
 	
-	// Получить или создать аптеку
-	// Возвращает (pharmacyID, created, error) где created=true если аптека была создана, false если обновлена
-	GetOrCreatePharmacy(ctx context.Context, address, phone string) (int, bool, error)
+	// Поиск товаров по тексту (ILIKE поиск по name и description)
+	SearchProductsByText(ctx context.Context, query string, limit int) ([]*domain.Product, error)
 	
-	// Сохранить связь товара с аптекой (цена и количество)
-	SavePharmacyProduct(ctx context.Context, productID, pharmacyID int, price int, qwt int) error
+	// Проверить существование товаров по product_id или именам (возвращает map[product_id]exists или map[name]exists)
+	CheckProductsExist(ctx context.Context, productIDs []string, names []string) (map[string]bool, error)
 	
-	// Найти аптеки с товаром в наличии (qwt > 0)
-	FindPharmaciesWithProduct(ctx context.Context, productID int) ([]*domain.PharmacyWithProduct, error)
+	// Получить товар по ID
+	GetProductByID(ctx context.Context, productID int) (*domain.Product, error)
 	
-	// Обновить номера телефонов аптек по адресам
-	UpdatePharmacyPhones(ctx context.Context, phones map[string]string) error
-	
-	// Проверить существование товаров по именам (возвращает map[name]exists)
-	CheckProductsExist(ctx context.Context, names []string) (map[string]bool, error)
-	
-	// Получить ID товара по имени (если существует)
-	GetProductIDByName(ctx context.Context, name string) (int, error)
+	// Получить товар по имени
+	GetProductByName(ctx context.Context, name string) (*domain.Product, error)
 	
 	// BatchSaveProducts сохраняет несколько товаров батчем (быстрее чем по одному)
-	// Возвращает map[name]productID
-	BatchSaveProducts(ctx context.Context, products map[string][]float32) (map[string]int, error)
+	// Возвращает map[product_id]productID или map[name]productID
+	BatchSaveProducts(ctx context.Context, products map[string]*domain.Product, embeddings map[string][]float32) (map[string]int, error)
 	
-	// BatchGetProductIDs получает ID товаров по именам батчем
-	// Возвращает map[name]productID (только для существующих)
-	BatchGetProductIDs(ctx context.Context, names []string) (map[string]int, error)
+	// BatchGetProductIDs получает ID товаров по product_id или именам батчем
+	// Возвращает map[product_id]productID или map[name]productID (только для существующих)
+	BatchGetProductIDs(ctx context.Context, productIDs []string, names []string) (map[string]int, error)
 	
-	// DecreaseProductQuantity уменьшает количество товара в аптеке
-	DecreaseProductQuantity(ctx context.Context, productID, pharmacyID, quantity int) error
+	// CheckProductAvailability проверяет наличие товара (qwt >= quantity)
+	CheckProductAvailability(ctx context.Context, productID int, quantity int) (bool, error)
 	
-	// GetPharmacyIDByAddress возвращает ID аптеки по адресу
-	GetPharmacyIDByAddress(ctx context.Context, address string) (int, error)
+	// DecreaseProductQuantity уменьшает количество товара (qwt -= quantity)
+	DecreaseProductQuantity(ctx context.Context, productID int, quantity int) error
 }
 
 // Embedder — порт сервиса эмбеддингов.

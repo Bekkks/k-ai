@@ -9,10 +9,11 @@ import (
 
 // Config — настройки приложения (env).
 type Config struct {
-	OpenAIKey   string
-	GPTModel    string
-	Address     string
-	DatabaseURL string
+	OpenAIKey      string
+	GPTModel       string
+	Address        string
+	DatabaseURL    string
+	BusinessConfig BusinessConfig
 }
 
 // Load читает .env и заполняет Config; при отсутствии OPENAI_API_KEY завершает программу.
@@ -37,5 +38,9 @@ func Load() Config {
 	if cfg.OpenAIKey == "" {
 		log.Fatal("OPENAI_API_KEY is required in .env")
 	}
+	
+	// Загружаем бизнес-конфигурацию
+	cfg.BusinessConfig = LoadBusinessConfig()
+	
 	return cfg
 }

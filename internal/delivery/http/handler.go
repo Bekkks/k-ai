@@ -30,7 +30,7 @@ func errorResponse(w http.ResponseWriter, statusCode int, message string) {
 	_ = json.NewEncoder(w).Encode(map[string]string{"detail": message})
 }
 
-// HandleProducts — POST /products: тело { "Products": [ { "Product_id", "name", "address", "phone" (опционально), "price" (string, может быть null/0), "qwt" (может отсутствовать → 0) } ] }.
+// HandleProducts — POST /products: тело { "Products": [ { "product_id", "name", "description" (опционально), "price" (int), "qwt" (int) } ] }.
 func (h *ProductHandler) HandleProducts(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -48,19 +48,21 @@ func (h *ProductHandler) HandleProducts(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	for _, p := range input.Products {
-		if p == nil || p.ProductID == "" || p.Name == "" || p.Address == "" {
-			http.Error(w, "product: Product_id, name and address required", http.StatusBadRequest)
+		if p == nil || p.Name == "" {
+			http.Error(w, "product: name required", http.StatusBadRequest)
 			return
 		}
 		// нормализуем поля
 		p.ProductID = strings.TrimSpace(p.ProductID)
 		p.Name = strings.TrimSpace(p.Name)
-		p.Address = strings.TrimSpace(p.Address)
-		p.Phone = strings.TrimSpace(p.Phone)
-		p.Price = strings.TrimSpace(p.Price)
+		p.Description = strings.TrimSpace(p.Description)
 		// qwt по умолчанию 0, если не указан
 		if p.Qwt < 0 {
 			p.Qwt = 0
+		}
+		// price не может быть отрицательным
+		if p.Price < 0 {
+			p.Price = 0
 		}
 	}
 	result, err := h.AddProducts.AddProducts(r.Context(), input.Products)
@@ -158,7 +160,7 @@ func (h *ProductHandler) HandleAskLLM(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// HandleUpdateDB — POST /api/v1/update_DB: тело { "Products": [ { "name", "address", "price", "qwt" } ] }.
+// HandleUpdateDB — POST /api/v1/update_DB: тело { "products": [ { "product_id", "name", "description", "price", "qwt" } ] }.
 // Возвращает {"status_code": 202, "message": "...", "details": {...}}
 func (h *ProductHandler) HandleUpdateDB(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -167,7 +169,7 @@ func (h *ProductHandler) HandleUpdateDB(w http.ResponseWriter, r *http.Request) 
 	}
 	
 	var input struct {
-		Products []map[string]interface{} `json:"Products"`
+		Products []map[string]interface{} `json:"products"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
 		errorResponse(w, http.StatusBadRequest, "Invalid JSON body")
@@ -175,7 +177,7 @@ func (h *ProductHandler) HandleUpdateDB(w http.ResponseWriter, r *http.Request) 
 	}
 	
 	if input.Products == nil {
-		errorResponse(w, http.StatusNotFound, "Invalid JSON body")
+		errorResponse(w, http.StatusBadRequest, "Invalid JSON body: missing 'products' field")
 		return
 	}
 	
@@ -186,66 +188,58 @@ func (h *ProductHandler) HandleUpdateDB(w http.ResponseWriter, r *http.Request) 
 			"status_code": 202,
 			"message":     "Total updated: 0",
 			"details": map[string]int{
-				"products_created":           0,
-				"pharmacies_created":          0,
-				"pharmacy_products_inserted":  0,
-				"skipped_invalid_qwt":          0,
+				"products_created": 0,
+				"products_updated": 0,
+				"failed_products":  0,
 			},
 		})
 		return
 	}
 	
-	// Конвертируем в domain.ProductInput с обработкой qwt
+	// Конвертируем в domain.ProductInput
 	var products []*domain.ProductInput
-	var skippedInvalidQwt int
 	
 	for _, pMap := range input.Products {
 		// Извлекаем поля
 		name, _ := pMap["name"].(string)
-		address, _ := pMap["address"].(string)
-		phone, _ := pMap["phone"].(string)
+		productID, _ := pMap["product_id"].(string)
+		description, _ := pMap["description"].(string)
 		
 		// Обработка price
-		var priceStr string
-		if price, ok := pMap["price"].(string); ok {
-			priceStr = price
-		} else if price, ok := pMap["price"].(float64); ok {
-			priceStr = fmt.Sprintf("%.0f", price)
-		} else if pMap["price"] == nil {
-			priceStr = "0"
+		var price int
+		if priceVal, ok := pMap["price"].(float64); ok {
+			price = int(priceVal)
+		} else if priceVal, ok := pMap["price"].(int); ok {
+			price = priceVal
 		}
 		
 		// Обработка qwt
-		qwt, isValid := parseQwtFromMap(pMap["qwt"])
-		if !isValid {
-			skippedInvalidQwt++
-			log.Printf("Skipping product %s at %s: invalid qwt", name, address)
-			continue
+		var qwt int
+		if qwtVal, ok := pMap["qwt"].(float64); ok {
+			qwt = int(qwtVal)
+		} else if qwtVal, ok := pMap["qwt"].(int); ok {
+			qwt = qwtVal
 		}
 		
 		// Валидация обязательных полей
 		name = strings.TrimSpace(name)
-		address = strings.TrimSpace(address)
-		if name == "" || address == "" {
-			skippedInvalidQwt++
-			log.Printf("Skipping product: missing name or address")
+		if name == "" {
+			log.Printf("Skipping product: missing name")
 			continue
 		}
 		
-		// Product_id опциональный, но если есть - используем
-		productID, _ := pMap["Product_id"].(string)
-		if productID == "" {
-			// Генерируем временный ID если нет
-			productID = uuid.New().String()
+		// qwt не может быть отрицательным
+		if qwt < 0 {
+			log.Printf("Skipping product %s: invalid qwt (%d)", name, qwt)
+			continue
 		}
 		
 		products = append(products, &domain.ProductInput{
-			ProductID: productID,
-			Name:      name,
-			Address:   address,
-			Phone:     strings.TrimSpace(phone),
-			Price:     priceStr,
-			Qwt:       qwt,
+			ProductID:   strings.TrimSpace(productID),
+			Name:        name,
+			Description: strings.TrimSpace(description),
+			Price:       price,
+			Qwt:         qwt,
 		})
 	}
 	
@@ -262,14 +256,12 @@ func (h *ProductHandler) HandleUpdateDB(w http.ResponseWriter, r *http.Request) 
 			w.WriteHeader(http.StatusAccepted)
 			_ = json.NewEncoder(w).Encode(map[string]interface{}{
 				"status_code": 202,
-				"message":     fmt.Sprintf("Total updated: %d (с ошибками)", result.PharmacyProductsInserted),
+				"message":     fmt.Sprintf("Total processed: %d (с ошибками)", result.ProductsCreated+result.ProductsUpdated),
 				"details": map[string]interface{}{
-					"products_created":           result.ProductsCreated,
-					"pharmacies_created":          result.PharmaciesCreated,
-					"pharmacy_products_inserted": result.PharmacyProductsInserted,
-					"failed_products":            result.FailedProducts,
-					"skipped_invalid_qwt":        skippedInvalidQwt,
-					"errors":                    result.FailedDetails,
+					"products_created": result.ProductsCreated,
+					"products_updated": result.ProductsUpdated,
+					"failed_products":  result.FailedProducts,
+					"errors":          result.FailedDetails,
 				},
 			})
 			return
@@ -282,62 +274,23 @@ func (h *ProductHandler) HandleUpdateDB(w http.ResponseWriter, r *http.Request) 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusAccepted)
 	responseDetails := map[string]interface{}{
-		"products_created":           result.ProductsCreated,
-		"pharmacies_created":          result.PharmaciesCreated,
-		"pharmacy_products_inserted": result.PharmacyProductsInserted,
-		"skipped_invalid_qwt":        skippedInvalidQwt,
+		"products_created": result.ProductsCreated,
+		"products_updated": result.ProductsUpdated,
+		"failed_products":  result.FailedProducts,
 	}
 	
 	// Добавляем информацию об ошибках, если есть
 	if result.FailedProducts > 0 {
-		responseDetails["failed_products"] = result.FailedProducts
 		responseDetails["errors"] = result.FailedDetails
 	}
 	
 	_ = json.NewEncoder(w).Encode(map[string]interface{}{
 		"status_code": 202,
-		"message":     fmt.Sprintf("Total updated: %d", result.PharmacyProductsInserted),
+		"message":     fmt.Sprintf("Total processed: %d", result.ProductsCreated+result.ProductsUpdated),
 		"details":      responseDetails,
 	})
 }
 
-// HandleUpdatePharmacyPhones — POST /api/v1/update_pharmacy_phones_numbers: тело { "адрес": "телефон", ... }.
-func (h *ProductHandler) HandleUpdatePharmacyPhones(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		errorResponse(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-	
-	var phones map[string]string
-	if err := json.NewDecoder(r.Body).Decode(&phones); err != nil {
-		errorResponse(w, http.StatusBadRequest, "Invalid JSON body")
-		return
-	}
-	
-	// Пустой список - валидный случай, возвращаем 200 OK
-	if len(phones) == 0 {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_ = json.NewEncoder(w).Encode(map[string]interface{}{
-			"status_code": 200,
-			"message":     "No phone numbers to update",
-		})
-		return
-	}
-	
-	if err := h.ProductRepo.UpdatePharmacyPhones(r.Context(), phones); err != nil {
-		log.Printf("Error updating pharmacy phones: %v", err)
-		errorResponse(w, http.StatusInternalServerError, "Failed to update pharmacy phone numbers")
-		return
-	}
-	
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{
-		"status_code": 200,
-		"message":     "Pharmacy phone numbers updated successfully",
-	})
-}
 
 // parseQwtFromMap парсит qwt из map[string]interface{} (из JSON).
 func parseQwtFromMap(qwt interface{}) (int, bool) {

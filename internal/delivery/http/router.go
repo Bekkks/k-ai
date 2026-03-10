@@ -14,5 +14,4 @@ func Register(mux *http.ServeMux, h *ProductHandler) {
 	// Новые API v1 эндпоинты (совместимость с 1С)
 	mux.HandleFunc("/api/v1/ask_llm", h.HandleAskLLM)
 	mux.HandleFunc("/api/v1/update_DB", h.HandleUpdateDB)
-	mux.HandleFunc("/api/v1/update_pharmacy_phones_numbers", h.HandleUpdatePharmacyPhones)
 }

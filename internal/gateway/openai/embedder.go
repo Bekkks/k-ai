@@ -16,21 +16,37 @@ type Embedder struct {
 	client *openai.Client
 }
 
-// NewEmbedder создаёт клиента эмбеддингов с прокси через SSH-туннель.
+// NewEmbedder создаёт клиента эмбеддингов с опциональным прокси через SSH-туннель.
 func NewEmbedder(apiKey string) *Embedder {
-	// 1. Настройка прокси для работы через SSH-туннель (локальный порт 39122)
-	proxyUrl, _ := url.Parse("http://127.0.0.1:39122")
-
-	transport := &http.Transport{
-		Proxy: http.ProxyURL(proxyUrl),
+	var httpClient *http.Client
+	
+	// Проверяем, нужно ли использовать прокси (через переменную окружения)
+	proxyURL := getEnv("OPENAI_PROXY", "")
+	if proxyURL != "" {
+		proxyUrl, err := url.Parse(proxyURL)
+		if err == nil {
+			transport := &http.Transport{
+				Proxy: http.ProxyURL(proxyUrl),
+			}
+			httpClient = &http.Client{
+				Transport: transport,
+				Timeout:   time.Minute * 10, // Увеличиваем таймаут для batch запросов
+			}
+		}
+	}
+	
+	// Если прокси не настроен, используем клиент без прокси
+	if httpClient == nil {
+		transport := &http.Transport{
+			Proxy: nil, // Явно отключаем прокси
+		}
+		httpClient = &http.Client{
+			Transport: transport,
+			Timeout:   time.Minute * 10,
+		}
 	}
 
-	httpClient := &http.Client{
-		Transport: transport,
-		Timeout:   time.Minute * 10, // Увеличиваем таймаут для batch запросов
-	}
-
-	// 2. Создание конфига с кастомным HTTP-клиентом
+	// Создание конфига с кастомным HTTP-клиентом
 	config := openai.DefaultConfig(apiKey)
 	config.HTTPClient = httpClient
 

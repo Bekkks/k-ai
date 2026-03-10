@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"fmt"
+	"log"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -48,30 +49,106 @@ func (r *ProductRepository) GetPool() *pgxpool.Pool {
 }
 
 // SaveProduct сохраняет товар с эмбеддингом и возвращает его ID.
-// Если товар с таким именем уже существует, возвращает его ID.
-func (r *ProductRepository) SaveProduct(ctx context.Context, name string, embedding []float32) (int, error) {
-	vec := pgvector.NewVector(embedding)
+// Если товар с таким product_id уже существует, обновляет его.
+// Если embedding == nil, embedding не обновляется.
+func (r *ProductRepository) SaveProduct(ctx context.Context, product *domain.Product, embedding []float32) (int, error) {
 	var productID int
-	err := r.pool.QueryRow(ctx, `
-		INSERT INTO products (name, embedding)
-		VALUES ($1, $2)
-		ON CONFLICT (name) DO UPDATE SET embedding = EXCLUDED.embedding
-		RETURNING id
-	`, name, vec).Scan(&productID)
-	if err != nil {
-		return 0, fmt.Errorf("save product: %w", err)
+	
+	// Если есть product_id, используем его для уникальности, иначе name
+	if product.ProductID != "" {
+		if embedding != nil {
+			vec := pgvector.NewVector(embedding)
+			err := r.pool.QueryRow(ctx, `
+				INSERT INTO products (product_id, name, description, qwt, price, embedding)
+				VALUES ($1, $2, $3, $4, $5, $6)
+				ON CONFLICT (product_id) DO UPDATE SET 
+					name = EXCLUDED.name,
+					description = EXCLUDED.description,
+					qwt = EXCLUDED.qwt,
+					price = EXCLUDED.price,
+					embedding = EXCLUDED.embedding,
+					updated_at = NOW()
+				RETURNING id
+			`, product.ProductID, product.Name, product.Description, product.Qwt, product.Price, vec).Scan(&productID)
+			if err != nil {
+				return 0, fmt.Errorf("save product: %w", err)
+			}
+		} else {
+			// Обновление без embedding
+			err := r.pool.QueryRow(ctx, `
+				INSERT INTO products (product_id, name, description, qwt, price)
+				VALUES ($1, $2, $3, $4, $5)
+				ON CONFLICT (product_id) DO UPDATE SET 
+					name = EXCLUDED.name,
+					description = EXCLUDED.description,
+					qwt = EXCLUDED.qwt,
+					price = EXCLUDED.price,
+					updated_at = NOW()
+				RETURNING id
+			`, product.ProductID, product.Name, product.Description, product.Qwt, product.Price).Scan(&productID)
+			if err != nil {
+				return 0, fmt.Errorf("save product: %w", err)
+			}
+		}
+	} else {
+		// Если нет product_id, используем name (для обратной совместимости)
+		if embedding != nil {
+			vec := pgvector.NewVector(embedding)
+			err := r.pool.QueryRow(ctx, `
+				INSERT INTO products (name, description, qwt, price, embedding)
+				VALUES ($1, $2, $3, $4, $5)
+				ON CONFLICT (name) DO UPDATE SET 
+					description = EXCLUDED.description,
+					qwt = EXCLUDED.qwt,
+					price = EXCLUDED.price,
+					embedding = EXCLUDED.embedding,
+					updated_at = NOW()
+				RETURNING id
+			`, product.Name, product.Description, product.Qwt, product.Price, vec).Scan(&productID)
+			if err != nil {
+				return 0, fmt.Errorf("save product: %w", err)
+			}
+		} else {
+			// Обновление без embedding
+			err := r.pool.QueryRow(ctx, `
+				INSERT INTO products (name, description, qwt, price)
+				VALUES ($1, $2, $3, $4)
+				ON CONFLICT (name) DO UPDATE SET 
+					description = EXCLUDED.description,
+					qwt = EXCLUDED.qwt,
+					price = EXCLUDED.price,
+					updated_at = NOW()
+				RETURNING id
+			`, product.Name, product.Description, product.Qwt, product.Price).Scan(&productID)
+			if err != nil {
+				return 0, fmt.Errorf("save product: %w", err)
+			}
+		}
 	}
 	return productID, nil
 }
 
 // SearchProductsByVector возвращает до limit товаров, ближайших по косинусному расстоянию к embedding.
+// Возвращает полную информацию о товаре включая qwt и price.
+// Игнорирует товары без embedding (NULL).
 func (r *ProductRepository) SearchProductsByVector(ctx context.Context, embedding []float32, limit int) ([]*domain.Product, error) {
 	if limit <= 0 {
-		limit = 5
+		limit = 10
 	}
 	vec := pgvector.NewVector(embedding)
+	
+	// Проверяем количество товаров с embedding
+	var totalCount int
+	err := r.pool.QueryRow(ctx, `SELECT COUNT(*) FROM products WHERE embedding IS NOT NULL`).Scan(&totalCount)
+	if err == nil {
+		log.Printf("[SearchProductsByVector] Total products with embedding: %d", totalCount)
+	}
+	
 	rows, err := r.pool.Query(ctx,
-		`SELECT id, name FROM products
+		`SELECT id, product_id, name, description, qwt, price, 
+		        (embedding <=> $1) as distance
+		 FROM products
+		 WHERE embedding IS NOT NULL
 		 ORDER BY embedding <=> $1 LIMIT $2`,
 		vec, limit)
 	if err != nil {
@@ -81,273 +158,354 @@ func (r *ProductRepository) SearchProductsByVector(ctx context.Context, embeddin
 	var out []*domain.Product
 	for rows.Next() {
 		p := new(domain.Product)
-		if err := rows.Scan(&p.ID, &p.Name); err != nil {
+		var productID *string
+		var description *string
+		var distance float64
+		if err := rows.Scan(&p.ID, &productID, &p.Name, &description, &p.Qwt, &p.Price, &distance); err != nil {
 			return nil, fmt.Errorf("scan product: %w", err)
 		}
+		if productID != nil {
+			p.ProductID = *productID
+		}
+		if description != nil {
+			p.Description = *description
+		}
+		log.Printf("[SearchProductsByVector] Found product: %s (id=%d, distance=%.4f)", p.Name, p.ID, distance)
 		out = append(out, p)
 	}
+	log.Printf("[SearchProductsByVector] Returning %d products", len(out))
 	return out, rows.Err()
 }
 
-// GetOrCreatePharmacy получает или создаёт аптеку по адресу и возвращает её ID и флаг создания.
-// Возвращает (pharmacyID, created, error) где created=true если аптека была создана, false если обновлена.
-func (r *ProductRepository) GetOrCreatePharmacy(ctx context.Context, address, phone string) (int, bool, error) {
-	// Сначала проверяем, существует ли аптека
-	var existingID int
-	err := r.pool.QueryRow(ctx, `SELECT id FROM pharmacies WHERE address = $1`, address).Scan(&existingID)
-	
-	// Преобразуем пустую строку в NULL для PostgreSQL
-	var phoneValue interface{} = phone
-	if phone == "" {
-		phoneValue = nil
+// SearchProductsByText выполняет текстовый поиск товаров по имени и описанию (ILIKE).
+func (r *ProductRepository) SearchProductsByText(ctx context.Context, query string, limit int) ([]*domain.Product, error) {
+	if limit <= 0 {
+		limit = 10
 	}
 	
-	var pharmacyID int
-	var created bool
-	
+	searchPattern := "%" + strings.ToLower(query) + "%"
+	rows, err := r.pool.Query(ctx,
+		`SELECT id, product_id, name, description, qwt, price 
+		 FROM products
+		 WHERE LOWER(name) LIKE $1 OR LOWER(description) LIKE $1
+		 ORDER BY 
+		   CASE 
+		     WHEN LOWER(name) LIKE $1 THEN 1
+		     WHEN LOWER(description) LIKE $1 THEN 2
+		   END,
+		   name
+		 LIMIT $2`,
+		searchPattern, limit)
 	if err != nil {
-		// Аптека не существует - создаем новую
-		if err == pgx.ErrNoRows {
-			err = r.pool.QueryRow(ctx, `
-				INSERT INTO pharmacies (address, phone)
-				VALUES ($1, $2)
-				RETURNING id
-			`, address, phoneValue).Scan(&pharmacyID)
-			if err != nil {
-				return 0, false, fmt.Errorf("get or create pharmacy: %w", err)
-			}
-			created = true
-		} else {
-			return 0, false, fmt.Errorf("get or create pharmacy: %w", err)
-		}
-	} else {
-		// Аптека существует - обновляем телефон
-		_, err = r.pool.Exec(ctx, `
-			UPDATE pharmacies
-			SET phone = $1
-			WHERE address = $2
-		`, phoneValue, address)
-		if err != nil {
-			return 0, false, fmt.Errorf("update pharmacy phone: %w", err)
-		}
-		pharmacyID = existingID
-		created = false
-	}
-	
-	return pharmacyID, created, nil
-}
-
-// SavePharmacyProduct сохраняет или обновляет связь товара с аптекой (цена и количество).
-func (r *ProductRepository) SavePharmacyProduct(ctx context.Context, productID, pharmacyID int, price int, qwt int) error {
-	_, err := r.pool.Exec(ctx, `
-		INSERT INTO pharmacy_products (product_id, pharmacy_id, price, qwt)
-		VALUES ($1, $2, $3, $4)
-		ON CONFLICT (product_id, pharmacy_id) 
-		DO UPDATE SET price = EXCLUDED.price, qwt = EXCLUDED.qwt
-	`, productID, pharmacyID, price, qwt)
-	if err != nil {
-		return fmt.Errorf("save pharmacy product: %w", err)
-	}
-	return nil
-}
-
-// FindPharmaciesWithProduct находит все аптеки, где товар есть в наличии (qwt > 0).
-func (r *ProductRepository) FindPharmaciesWithProduct(ctx context.Context, productID int) ([]*domain.PharmacyWithProduct, error) {
-	rows, err := r.pool.Query(ctx, `
-		SELECT 
-			p.id,
-			p.address,
-			p.phone,
-			pp.price,
-			pp.qwt
-		FROM pharmacy_products pp
-		JOIN pharmacies p ON pp.pharmacy_id = p.id
-		WHERE pp.product_id = $1 AND pp.qwt > 0
-		ORDER BY pp.price ASC
-	`, productID)
-	if err != nil {
-		return nil, fmt.Errorf("find pharmacies with product: %w", err)
+		return nil, fmt.Errorf("search products by text: %w", err)
 	}
 	defer rows.Close()
-	var out []*domain.PharmacyWithProduct
+	var out []*domain.Product
 	for rows.Next() {
-		pp := new(domain.PharmacyWithProduct)
-		var phone *string
-		if err := rows.Scan(&pp.PharmacyID, &pp.Address, &phone, &pp.Price, &pp.Qwt); err != nil {
-			return nil, fmt.Errorf("scan pharmacy with product: %w", err)
+		p := new(domain.Product)
+		var productID *string
+		var description *string
+		if err := rows.Scan(&p.ID, &productID, &p.Name, &description, &p.Qwt, &p.Price); err != nil {
+			return nil, fmt.Errorf("scan product: %w", err)
 		}
-		if phone != nil {
-			pp.Phone = *phone
+		if productID != nil {
+			p.ProductID = *productID
 		}
-		out = append(out, pp)
+		if description != nil {
+			p.Description = *description
+		}
+		log.Printf("[SearchProductsByText] Found product: %s (id=%d)", p.Name, p.ID)
+		out = append(out, p)
 	}
+	log.Printf("[SearchProductsByText] Returning %d products", len(out))
 	return out, rows.Err()
 }
 
-// UpdatePharmacyPhones обновляет номера телефонов аптек по их адресам.
-// Принимает map[address]phone и обновляет соответствующие записи.
-func (r *ProductRepository) UpdatePharmacyPhones(ctx context.Context, phones map[string]string) error {
-	for address, phone := range phones {
-		var phoneValue interface{} = phone
-		if phone == "" {
-			phoneValue = nil
-		}
-		_, err := r.pool.Exec(ctx, `
-			UPDATE pharmacies
-			SET phone = $1
-			WHERE address = $2
-		`, phoneValue, address)
-		if err != nil {
-			return fmt.Errorf("update pharmacy phone for %s: %w", address, err)
-		}
-	}
-	return nil
-}
-
-// CheckProductsExist проверяет существование товаров по именам.
-// Возвращает map[name]exists (true если товар существует).
-func (r *ProductRepository) CheckProductsExist(ctx context.Context, names []string) (map[string]bool, error) {
-	if len(names) == 0 {
-		return make(map[string]bool), nil
-	}
-	
+// CheckProductsExist проверяет существование товаров по product_id или именам.
+// Возвращает map[key]exists где key - это product_id или name.
+func (r *ProductRepository) CheckProductsExist(ctx context.Context, productIDs []string, names []string) (map[string]bool, error) {
 	result := make(map[string]bool)
-	// Инициализируем все как false
-	for _, name := range names {
-		result[name] = false
-	}
 	
-	rows, err := r.pool.Query(ctx, `
-		SELECT name FROM products WHERE name = ANY($1)
-	`, names)
-	if err != nil {
-		return nil, fmt.Errorf("check products exist: %w", err)
-	}
-	defer rows.Close()
-	
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			return nil, fmt.Errorf("scan product name: %w", err)
+	// Проверяем по product_id
+	if len(productIDs) > 0 {
+		for _, pid := range productIDs {
+			result[pid] = false
 		}
-		result[name] = true
+		rows, err := r.pool.Query(ctx, `
+			SELECT product_id FROM products WHERE product_id = ANY($1)
+		`, productIDs)
+		if err != nil {
+			return nil, fmt.Errorf("check products exist by product_id: %w", err)
+		}
+		for rows.Next() {
+			var pid string
+			if err := rows.Scan(&pid); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("scan product_id: %w", err)
+			}
+			result[pid] = true
+		}
+		rows.Close()
 	}
 	
-	return result, rows.Err()
+	// Проверяем по именам
+	if len(names) > 0 {
+		for _, name := range names {
+			result[name] = false
+		}
+		rows, err := r.pool.Query(ctx, `
+			SELECT name FROM products WHERE name = ANY($1)
+		`, names)
+		if err != nil {
+			return nil, fmt.Errorf("check products exist by name: %w", err)
+		}
+		for rows.Next() {
+			var name string
+			if err := rows.Scan(&name); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("scan product name: %w", err)
+			}
+			result[name] = true
+		}
+		rows.Close()
+	}
+	
+	return result, nil
 }
 
-// GetProductIDByName возвращает ID товара по имени, если он существует.
-// Если товар не найден, возвращает 0, nil.
-func (r *ProductRepository) GetProductIDByName(ctx context.Context, name string) (int, error) {
-	var productID int
+// GetProductByID возвращает товар по внутреннему ID.
+func (r *ProductRepository) GetProductByID(ctx context.Context, productID int) (*domain.Product, error) {
+	p := new(domain.Product)
+	var extProductID *string
+	var description *string
 	err := r.pool.QueryRow(ctx, `
-		SELECT id FROM products WHERE name = $1
-	`, name).Scan(&productID)
+		SELECT id, product_id, name, description, qwt, price 
+		FROM products WHERE id = $1
+	`, productID).Scan(&p.ID, &extProductID, &p.Name, &description, &p.Qwt, &p.Price)
 	if err != nil {
 		if err == pgx.ErrNoRows {
-			return 0, nil // Товар не найден - это нормально
+			return nil, fmt.Errorf("товар с ID %d не найден", productID)
 		}
-		return 0, fmt.Errorf("get product id by name: %w", err)
+		return nil, fmt.Errorf("get product by id: %w", err)
 	}
-	return productID, nil
+	if extProductID != nil {
+		p.ProductID = *extProductID
+	}
+	if description != nil {
+		p.Description = *description
+	}
+	return p, nil
 }
 
-// BatchGetProductIDs получает ID товаров по именам батчем.
-// Возвращает map[name]productID (только для существующих товаров).
-func (r *ProductRepository) BatchGetProductIDs(ctx context.Context, names []string) (map[string]int, error) {
-	if len(names) == 0 {
-		return make(map[string]int), nil
-	}
-	
-	result := make(map[string]int)
-	rows, err := r.pool.Query(ctx, `
-		SELECT id, name FROM products WHERE name = ANY($1)
-	`, names)
+// GetProductByName возвращает товар по имени.
+func (r *ProductRepository) GetProductByName(ctx context.Context, name string) (*domain.Product, error) {
+	p := new(domain.Product)
+	var extProductID *string
+	var description *string
+	err := r.pool.QueryRow(ctx, `
+		SELECT id, product_id, name, description, qwt, price 
+		FROM products WHERE name = $1
+	`, name).Scan(&p.ID, &extProductID, &p.Name, &description, &p.Qwt, &p.Price)
 	if err != nil {
-		return nil, fmt.Errorf("batch get product ids: %w", err)
-	}
-	defer rows.Close()
-	
-	for rows.Next() {
-		var id int
-		var name string
-		if err := rows.Scan(&id, &name); err != nil {
-			return nil, fmt.Errorf("scan product id: %w", err)
+		if err == pgx.ErrNoRows {
+			return nil, fmt.Errorf("товар '%s' не найден", name)
 		}
-		result[name] = id
+		return nil, fmt.Errorf("get product by name: %w", err)
 	}
-	
-	return result, rows.Err()
+	if extProductID != nil {
+		p.ProductID = *extProductID
+	}
+	if description != nil {
+		p.Description = *description
+	}
+	return p, nil
 }
 
-// BatchSaveProducts сохраняет несколько товаров батчем используя COPY или batch INSERT.
-// Возвращает map[name]productID.
-func (r *ProductRepository) BatchSaveProducts(ctx context.Context, products map[string][]float32) (map[string]int, error) {
+// BatchSaveProducts сохраняет несколько товаров батчем.
+// products - map[key]*Product где key - это product_id или name
+// embeddings - map[key][]float32 где key соответствует products
+// Возвращает map[key]productID
+func (r *ProductRepository) BatchSaveProducts(ctx context.Context, products map[string]*domain.Product, embeddings map[string][]float32) (map[string]int, error) {
 	if len(products) == 0 {
 		return make(map[string]int), nil
 	}
 	
-	// Используем batch INSERT с ON CONFLICT для эффективности
-	// PostgreSQL может обработать много строк за один запрос
 	result := make(map[string]int)
+	const batchSize = 1000
 	
 	// Подготавливаем данные для batch INSERT
 	type productData struct {
-		name      string
+		key       string
+		product   *domain.Product
 		embedding pgvector.Vector
 	}
 	
 	productList := make([]productData, 0, len(products))
-	nameOrder := make([]string, 0, len(products))
-	
-	for name, emb := range products {
+	for key, product := range products {
+		emb, ok := embeddings[key]
+		if !ok {
+			return nil, fmt.Errorf("embedding not found for product key: %s", key)
+		}
 		productList = append(productList, productData{
-			name:      name,
+			key:       key,
+			product:   product,
 			embedding: pgvector.NewVector(emb),
 		})
-		nameOrder = append(nameOrder, name)
 	}
 	
-	// Используем COPY для максимальной производительности (самый быстрый способ)
-	// Но COPY не поддерживает ON CONFLICT напрямую, поэтому используем временную таблицу
-	// или делаем batch INSERT с VALUES
+	// Разделяем товары на две группы: с product_id и без
+	productsWithID := make([]productData, 0)
+	productsWithoutID := make([]productData, 0)
 	
-	// Вариант 1: Batch INSERT с VALUES (проще и достаточно быстро)
-	// Разбиваем на батчи по 1000 для избежания слишком больших запросов
-	const batchSize = 1000
+	for _, p := range productList {
+		if p.product.ProductID != "" {
+			productsWithID = append(productsWithID, p)
+		} else {
+			productsWithoutID = append(productsWithoutID, p)
+		}
+	}
 	
-	for i := 0; i < len(productList); i += batchSize {
-		end := i + batchSize
-		if end > len(productList) {
-			end = len(productList)
+	// Обрабатываем товары с product_id
+	if len(productsWithID) > 0 {
+		for i := 0; i < len(productsWithID); i += batchSize {
+			end := i + batchSize
+			if end > len(productsWithID) {
+				end = len(productsWithID)
+			}
+			batch := productsWithID[i:end]
+			
+			query := `INSERT INTO products (product_id, name, description, qwt, price, embedding) VALUES `
+			args := make([]interface{}, 0, len(batch)*6)
+			placeholders := make([]string, 0, len(batch))
+			
+			for idx, p := range batch {
+				placeholder := fmt.Sprintf("($%d, $%d, $%d, $%d, $%d, $%d)", 
+					idx*6+1, idx*6+2, idx*6+3, idx*6+4, idx*6+5, idx*6+6)
+				placeholders = append(placeholders, placeholder)
+				args = append(args, p.product.ProductID, p.product.Name, p.product.Description, 
+					p.product.Qwt, p.product.Price, p.embedding)
+			}
+			
+			query += strings.Join(placeholders, ", ")
+			query += ` ON CONFLICT (product_id) DO UPDATE SET 
+				name = EXCLUDED.name,
+				description = EXCLUDED.description,
+				qwt = EXCLUDED.qwt,
+				price = EXCLUDED.price,
+				embedding = EXCLUDED.embedding,
+				updated_at = NOW()
+			RETURNING id, product_id as key`
+			
+			rows, err := r.pool.Query(ctx, query, args...)
+			if err != nil {
+				return nil, fmt.Errorf("batch save products with id: %w", err)
+			}
+			
+			for rows.Next() {
+				var id int
+				var key string
+				if err := rows.Scan(&id, &key); err != nil {
+					rows.Close()
+					return nil, fmt.Errorf("scan batch product: %w", err)
+				}
+				result[key] = id
+			}
+			rows.Close()
 		}
-		batch := productList[i:end]
-		
-		// Строим batch INSERT запрос
-		query := `INSERT INTO products (name, embedding) VALUES `
-		args := make([]interface{}, 0, len(batch)*2)
-		placeholders := make([]string, 0, len(batch))
-		
-		for idx, p := range batch {
-			placeholder := fmt.Sprintf("($%d, $%d)", idx*2+1, idx*2+2)
-			placeholders = append(placeholders, placeholder)
-			args = append(args, p.name, p.embedding)
+	}
+	
+	// Обрабатываем товары без product_id (используем name для конфликта)
+	if len(productsWithoutID) > 0 {
+		for i := 0; i < len(productsWithoutID); i += batchSize {
+			end := i + batchSize
+			if end > len(productsWithoutID) {
+				end = len(productsWithoutID)
+			}
+			batch := productsWithoutID[i:end]
+			
+			query := `INSERT INTO products (product_id, name, description, qwt, price, embedding) VALUES `
+			args := make([]interface{}, 0, len(batch)*6)
+			placeholders := make([]string, 0, len(batch))
+			
+			for idx, p := range batch {
+				placeholder := fmt.Sprintf("($%d, $%d, $%d, $%d, $%d, $%d)", 
+					idx*6+1, idx*6+2, idx*6+3, idx*6+4, idx*6+5, idx*6+6)
+				placeholders = append(placeholders, placeholder)
+				args = append(args, nil, p.product.Name, p.product.Description, 
+					p.product.Qwt, p.product.Price, p.embedding)
+			}
+			
+			query += strings.Join(placeholders, ", ")
+			// Используем простой ON CONFLICT (name) - PostgreSQL автоматически использует частичный индекс
+			// где product_id IS NULL, так как он единственный уникальный индекс на name
+			query += ` ON CONFLICT (name) DO UPDATE SET 
+				description = EXCLUDED.description,
+				qwt = EXCLUDED.qwt,
+				price = EXCLUDED.price,
+				embedding = EXCLUDED.embedding,
+				updated_at = NOW()
+			RETURNING id, name as key`
+			
+			rows, err := r.pool.Query(ctx, query, args...)
+			if err != nil {
+				return nil, fmt.Errorf("batch save products without id: %w", err)
+			}
+			
+			for rows.Next() {
+				var id int
+				var key string
+				if err := rows.Scan(&id, &key); err != nil {
+					rows.Close()
+					return nil, fmt.Errorf("scan batch product: %w", err)
+				}
+				result[key] = id
+			}
+			rows.Close()
 		}
-		
-		query += strings.Join(placeholders, ", ")
-		query += ` ON CONFLICT (name) DO UPDATE SET embedding = EXCLUDED.embedding RETURNING id, name`
-		
-		rows, err := r.pool.Query(ctx, query, args...)
+	}
+	
+	return result, nil
+}
+
+// BatchGetProductIDs получает ID товаров по product_id или именам батчем.
+// Возвращает map[key]productID где key - это product_id или name.
+func (r *ProductRepository) BatchGetProductIDs(ctx context.Context, productIDs []string, names []string) (map[string]int, error) {
+	result := make(map[string]int)
+	
+	// Получаем по product_id
+	if len(productIDs) > 0 {
+		rows, err := r.pool.Query(ctx, `
+			SELECT id, product_id FROM products WHERE product_id = ANY($1)
+		`, productIDs)
 		if err != nil {
-			return nil, fmt.Errorf("batch save products: %w", err)
+			return nil, fmt.Errorf("batch get product ids by product_id: %w", err)
 		}
-		
+		for rows.Next() {
+			var id int
+			var pid string
+			if err := rows.Scan(&id, &pid); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("scan product id: %w", err)
+			}
+			result[pid] = id
+		}
+		rows.Close()
+	}
+	
+	// Получаем по именам
+	if len(names) > 0 {
+		rows, err := r.pool.Query(ctx, `
+			SELECT id, name FROM products WHERE name = ANY($1)
+		`, names)
+		if err != nil {
+			return nil, fmt.Errorf("batch get product ids by name: %w", err)
+		}
 		for rows.Next() {
 			var id int
 			var name string
 			if err := rows.Scan(&id, &name); err != nil {
 				rows.Close()
-				return nil, fmt.Errorf("scan batch product: %w", err)
+				return nil, fmt.Errorf("scan product id: %w", err)
 			}
 			result[name] = id
 		}
@@ -357,34 +515,35 @@ func (r *ProductRepository) BatchSaveProducts(ctx context.Context, products map[
 	return result, nil
 }
 
-// DecreaseProductQuantity уменьшает количество товара в аптеке.
-// Возвращает ошибку, если qwt < quantity или товар/аптека не найдены.
-func (r *ProductRepository) DecreaseProductQuantity(ctx context.Context, productID, pharmacyID, quantity int) error {
+// CheckProductAvailability проверяет наличие товара (qwt >= quantity).
+func (r *ProductRepository) CheckProductAvailability(ctx context.Context, productID int, quantity int) (bool, error) {
+	var currentQwt int
+	err := r.pool.QueryRow(ctx, `
+		SELECT qwt FROM products WHERE id = $1
+	`, productID).Scan(&currentQwt)
+	if err != nil {
+		if err == pgx.ErrNoRows {
+			return false, fmt.Errorf("товар с ID %d не найден", productID)
+		}
+		return false, fmt.Errorf("check product availability: %w", err)
+	}
+	return currentQwt >= quantity, nil
+}
+
+// DecreaseProductQuantity уменьшает количество товара (qwt -= quantity).
+func (r *ProductRepository) DecreaseProductQuantity(ctx context.Context, productID int, quantity int) error {
 	result, err := r.pool.Exec(ctx, `
-		UPDATE pharmacy_products
-		SET qwt = qwt - $1
-		WHERE product_id = $2 AND pharmacy_id = $3 AND qwt >= $1
-	`, quantity, productID, pharmacyID)
+		UPDATE products
+		SET qwt = qwt - $1, updated_at = NOW()
+		WHERE id = $2 AND qwt >= $1
+	`, quantity, productID)
 	if err != nil {
 		return fmt.Errorf("decrease product quantity: %w", err)
 	}
 	
 	if result.RowsAffected() == 0 {
-		return fmt.Errorf("недостаточно товара в наличии или товар/аптека не найдены")
+		return fmt.Errorf("недостаточно товара в наличии или товар не найден")
 	}
 	
 	return nil
-}
-
-// GetPharmacyIDByAddress возвращает ID аптеки по адресу.
-func (r *ProductRepository) GetPharmacyIDByAddress(ctx context.Context, address string) (int, error) {
-	var pharmacyID int
-	err := r.pool.QueryRow(ctx, `SELECT id FROM pharmacies WHERE address = $1`, address).Scan(&pharmacyID)
-	if err != nil {
-		if err == pgx.ErrNoRows {
-			return 0, fmt.Errorf("аптека с адресом %s не найдена", address)
-		}
-		return 0, fmt.Errorf("get pharmacy id by address: %w", err)
-	}
-	return pharmacyID, nil
 }

@@ -81,7 +81,7 @@ func main() {
 	chatRepo := postgres.NewChatRepository(productRepo.GetPool())
 	
 	// Создаём OrderRepository (используем тот же pool и productRepo для уменьшения qwt)
-	orderRepo := postgres.NewOrderRepository(productRepo.GetPool(), productRepo)
+	orderRepo := postgres.NewOrderRepository(productRepo.GetPool(), productRepo, cfg.BusinessConfig.MinOrderAmount)
 
 	embedder := openai.NewEmbedder(cfg.OpenAIKey)
 	chatGateway := openai.NewChatGateway(cfg.OpenAIKey, cfg.GPTModel)
@@ -90,7 +90,7 @@ func main() {
 		Repo:     productRepo,
 		Embedder: embedder,
 	}
-	chatUC := app.NewChatUseCase(chatGateway, embedder, productRepo, chatRepo, orderRepo)
+	chatUC := app.NewChatUseCase(chatGateway, embedder, productRepo, chatRepo, orderRepo, cfg.BusinessConfig)
 
 	// Запускаем периодическую очистку старых диалогов (каждый час)
 	go func() {

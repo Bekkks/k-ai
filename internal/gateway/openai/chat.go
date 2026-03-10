@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"time"
 
 	"github.com/sashabaranov/go-openai"
@@ -19,21 +20,37 @@ type ChatGateway struct {
 	model  string
 }
 
-// NewChatGateway создаёт шлюз чата с прокси через SSH-туннель.
+// NewChatGateway создаёт шлюз чата с опциональным прокси через SSH-туннель.
 func NewChatGateway(apiKey, model string) *ChatGateway {
-	// 1. Настройка прокси для работы через SSH-туннель (локальный порт 39122)
-	proxyUrl, _ := url.Parse("http://127.0.0.1:39122")
+	var httpClient *http.Client
 	
-	transport := &http.Transport{
-		Proxy: http.ProxyURL(proxyUrl),
+	// Проверяем, нужно ли использовать прокси (через переменную окружения)
+	proxyURL := getEnv("OPENAI_PROXY", "")
+	if proxyURL != "" {
+		proxyUrl, err := url.Parse(proxyURL)
+		if err == nil {
+			transport := &http.Transport{
+				Proxy: http.ProxyURL(proxyUrl),
+			}
+			httpClient = &http.Client{
+				Transport: transport,
+				Timeout:   time.Minute * 2,
+			}
+		}
+	}
+	
+	// Если прокси не настроен, используем клиент без прокси
+	if httpClient == nil {
+		transport := &http.Transport{
+			Proxy: nil, // Явно отключаем прокси
+		}
+		httpClient = &http.Client{
+			Transport: transport,
+			Timeout:   time.Minute * 2,
+		}
 	}
 
-	httpClient := &http.Client{
-		Transport: transport,
-		Timeout:   time.Minute * 2,
-	}
-
-	// 2. Создание конфига с кастомным HTTP-клиентом
+	// Создание конфига с кастомным HTTP-клиентом
 	config := openai.DefaultConfig(apiKey)
 	config.HTTPClient = httpClient
 
@@ -41,6 +58,14 @@ func NewChatGateway(apiKey, model string) *ChatGateway {
 		client: openai.NewClientWithConfig(config),
 		model:  model,
 	}
+}
+
+// getEnv получает переменную окружения или возвращает defaultValue
+func getEnv(key, defaultValue string) string {
+	if value := os.Getenv(key); value != "" {
+		return value
+	}
+	return defaultValue
 }
 
 // Chat выполняет диалог с поддержкой tool calls; runTool вызывается при каждом tool call.

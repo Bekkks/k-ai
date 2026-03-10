@@ -1,9 +1,11 @@
--- Удаление таблиц в обратном порядке (сначала зависимые, потом основные)
--- CASCADE автоматически удалит все индексы, ограничения и зависимости
-DROP TABLE IF EXISTS pharmacy_products CASCADE;
-DROP TABLE IF EXISTS pharmacies CASCADE;
+-- Откат миграции: удаление всех таблиц и функций
+
+DROP TRIGGER IF EXISTS trigger_update_chat_thread_updated_at ON chat_messages;
+DROP FUNCTION IF EXISTS update_chat_thread_updated_at();
+
+DROP TABLE IF EXISTS chat_messages CASCADE;
+DROP TABLE IF EXISTS chat_threads CASCADE;
+DROP TABLE IF EXISTS orders CASCADE;
 DROP TABLE IF EXISTS products CASCADE;
 
--- Удаление расширения vector (опционально, может использоваться другими БД)
--- Раскомментируйте, если нужно полностью удалить расширение:
--- DROP EXTENSION IF EXISTS vector CASCADE;
+DROP EXTENSION IF EXISTS vector;
